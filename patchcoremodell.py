@@ -3,7 +3,7 @@
 PatchCore mit persistentem Patch-Speicher, FAISS und Cross-Validation.
 
 Befehle:
-  build  Extrahiert Features ausschließlich aus guten trainval-Sequenzen.
+  build  Extrahiert Features aus guten trainval-Sequenzen und kalibriert Schwellen.
   score  Wertet eine Fold-Kombination oder das unabhängige Testset aus.
   cv     Führt automatisch eine K-Fold-Cross-Validation durch und erstellt
          zusätzlich gepoolte Out-of-Fold-Metriken.
@@ -20,7 +20,14 @@ Beispiel:
 Wichtig:
 - Der Patch-Speicher enthält nur gute Sequenzen aus trainval, niemals Testdaten.
 - Bei CV wird der jeweils ausgewertete Fold aus der Trainingsbank ausgeschlossen.
-- AUROC und Average Precision (AP) werden berechnet.
+- build kalibriert Schwellen an zurückgehaltenen guten Trainingsgruppen.
+- score und cv verwenden die zur Trainingsbank und Score-Konfiguration passenden
+  Schwellen. Fehlt eine Kalibrierung, wird sie vor der Auswertung nachgeholt.
+- Ausgaben enthalten AUROC, AP, Accuracy, Precision, Recall, F1 und FPR.
+- Standard-Frame-Score: Mittelwert des höchsten Prozents der geglätteten
+  relativen Patch-Distanzen (Prozent der Merkmalsnorm des Referenzpatches).
+  Die Prozentwerte beziehen sich auf Bildmerkmale, nicht auf rohe Grauwerte.
+  --pixel-percent 0 --distance-mode absolute stellt den früheren Maximalwert her.
 - Die Nearest-Neighbor-Suche erfolgt mit FAISS IndexFlatL2.
 - IndexFlatL2 führt eine exakte Suche durch.
 - FAISS liefert quadrierte L2-Distanzen. Diese werden vor der weiteren
@@ -29,8 +36,10 @@ Wichtig:
 """
 
 import argparse
+import hashlib
 import json
 import time
+from tempfile import NamedTemporaryFile
 from pathlib import Path
 
 import numpy as np
@@ -44,6 +53,9 @@ from torch.utils.data import DataLoader, Subset
 from torchvision.models import Wide_ResNet50_2_Weights, wide_resnet50_2
 
 from bottle_dataset import BottleDataset
+
+
+RANDOM_WEIGHTS_SEED = 42
 
 
 IMN_MEAN = torch.tensor(
@@ -123,7 +135,12 @@ class FeatureExtractor(torch.nn.Module):
             else Wide_ResNet50_2_Weights.IMAGENET1K_V1
         )
 
-        model = wide_resnet50_2(weights=weights)
+        if random_weights:
+            with torch.random.fork_rng(devices=[]):
+                torch.random.default_generator.manual_seed(RANDOM_WEIGHTS_SEED)
+                model = wide_resnet50_2(weights=None)
+        else:
+            model = wide_resnet50_2(weights=weights)
 
         self.stem = torch.nn.Sequential(
             model.conv1,
@@ -190,18 +207,14 @@ def group_col(df):
 # --------------------------------------------------------------------------- #
 
 def import_faiss():
-    """
-    Lädt FAISS erst bei der Auswertung.
-
-    Der Build-Befehl benötigt FAISS nicht.
-    """
+    """Lädt FAISS für Kalibrierung und Auswertung."""
     try:
         import faiss
     except ImportError as exc:
         raise SystemExit(
             "\nFEHLER: FAISS ist nicht installiert.\n\n"
-            "Für die Score- und CV-Auswertung wird das Python-Paket "
-            "'faiss' benötigt.\n"
+            "Für Kalibrierung und Auswertung wird das Python-Paket "
+            "'faiss-cpu' benötigt.\n"
             "Bitte installiere eine zu deiner Python- und Windows-Version "
             "passende FAISS-CPU-Version.\n\n"
             "Wenn die Installation unter Windows nicht funktioniert, "
@@ -297,7 +310,7 @@ def build_faiss_index(bank, faiss, add_chunk=65536):
     return index
 
 
-def faiss_nn_dist(query, index, device):
+def faiss_nn_dist(query, index, device, reference_norms=None):
     """
     Berechnet die exakte nächste Nachbar-Distanz mit FAISS.
 
@@ -320,11 +333,14 @@ def faiss_nn_dist(query, index, device):
         .numpy()
     )
 
-    distances_squared, _ = index.search(query_np, 1)
+    distances_squared, neighbors = index.search(query_np, 1)
 
     distances = np.sqrt(
         np.maximum(distances_squared[:, 0], 0.0)
     ).astype(np.float32, copy=False)
+
+    if reference_norms is not None:
+        distances *= 100.0 / reference_norms[neighbors[:, 0]]
 
     return torch.from_numpy(distances).to(device)
 
@@ -334,6 +350,16 @@ def faiss_nn_dist(query, index, device):
 # --------------------------------------------------------------------------- #
 
 def cmd_build(args):
+    build_store(args)
+    index = pd.read_csv(Path(args.inputs) / "index.csv")
+    if args.train_folds is None:
+        args.train_folds = sorted(
+            int(fold) for fold in index.loc[index["split"] == "trainval", "fold"].unique()
+        )
+    get_calibration(args)
+
+
+def build_store(args):
 
     device = torch.device(
         "cuda" if torch.cuda.is_available() else "cpu"
@@ -406,6 +432,9 @@ def cmd_build(args):
             if info_path.exists()
             else None
         )
+
+    if info is not None:
+        validate_random_weights(info)
 
     done = set(
         manifest.bottle_id.astype(str)
@@ -539,6 +568,7 @@ def cmd_build(args):
                 "layers": "layer2+layer3",
                 "dim": args.dim,
                 "random_weights": bool(args.random_weights),
+                "random_weights_seed": RANDOM_WEIGHTS_SEED if args.random_weights else None,
                 "input_hw": list(x.shape[-2:]),
                 "grid_hw": [height, width],
                 "frame_stride": args.frame_stride,
@@ -674,6 +704,32 @@ def load_bank(store, shard_ids, center, halfwidth):
 # Metriken
 # --------------------------------------------------------------------------- #
 
+def validate_random_weights(info):
+    if info["random_weights"] and info.get("random_weights_seed") != RANDOM_WEIGHTS_SEED:
+        raise SystemExit(
+            "Dieser ältere Store enthält nicht reproduzierbare Zufallsgewichte. "
+            "Bitte build --random-weights --rebuild ausführen."
+        )
+
+
+def add_classification_metrics(result, prefix, labels, predictions):
+    labels = np.asarray(labels, dtype=int)
+    predictions = np.asarray(predictions, dtype=bool)
+    tp = int(np.sum((labels == 1) & predictions))
+    fp = int(np.sum((labels == 0) & predictions))
+    tn = int(np.sum((labels == 0) & ~predictions))
+    fn = int(np.sum((labels == 1) & ~predictions))
+    denominators = {
+        "accuracy": (tp + tn, tp + tn + fp + fn),
+        "precision": (tp, tp + fp),
+        "recall": (tp, tp + fn),
+        "f1": (2 * tp, 2 * tp + fp + fn),
+        "fpr": (fp, fp + tn),
+    }
+    for name, (numerator, denominator) in denominators.items():
+        result[f"{name}_{prefix}"] = numerator / denominator if denominator else None
+
+
 def add_binary_metrics(result, prefix, labels, scores):
 
     labels = np.asarray(labels, dtype=int)
@@ -691,7 +747,7 @@ def add_binary_metrics(result, prefix, labels, scores):
     )
 
 
-def evaluate(frame_scores, topk):
+def aggregate_scores(frame_scores, topk):
 
     # Kennzahlen pro bottle_id
     sweep = (
@@ -723,39 +779,92 @@ def evaluate(frame_scores, topk):
         .reset_index()
     )
 
+    return {
+        "frame": (frame_scores, ("score",)),
+        "sweep": (sweep, ("score_max", "score_topk")),
+        "group": (group, (
+            "score_max_mean_direction", "score_max_max_direction",
+            "score_topk_mean_direction", "score_topk_max_direction",
+        )),
+    }
+
+
+def evaluate(levels, thresholds):
     metrics = {}
+    for level, (data, score_columns) in levels.items():
+        for column in score_columns:
+            prefix = f"{level}_{column}"
+            threshold = thresholds[prefix]
+            predictions = data[column] > threshold
+            data[f"threshold_{column}"] = threshold
+            data[f"prediction_{column}"] = predictions.astype(int)
+            metrics[f"threshold_{prefix}"] = threshold
+            add_binary_metrics(metrics, prefix, data["label"], data[column])
+            add_classification_metrics(metrics, prefix, data["label"], predictions)
+    return metrics
 
-    for level, data in (
-        ("sweep", sweep),
-        ("group", group)
-    ):
 
-        if level == "sweep":
+def get_calibration(args):
+    inputs = Path(args.inputs).resolve()
+    store = Path(args.store)
+    settings = {
+        "version": 1,
+        "inputs": str(inputs),
+        "train_folds": sorted(set(args.train_folds)),
+        **{name: getattr(args, name) for name in (
+            "phase_centers", "phase_halfwidth", "coreset_ratio", "frame_stride_eval",
+            "sigma", "topk", "pixel_percent", "distance_mode",
+            "threshold_quantile", "calibration_fraction", "calibration_seed",
+        )},
+    }
+    files = (
+        inputs / "index.csv", inputs / "stats.json",
+        store / "store.json", store / "manifest.csv",
+    )
+    if not all(path.is_file() for path in files):
+        raise SystemExit("Eingabedaten oder Patch-Speicher fehlen. Bitte zuerst build ausführen.")
 
-            score_columns = (
-                "score_max",
-                "score_topk"
+    settings["file_versions"] = [path.stat().st_mtime_ns for path in files]
+    key = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:20]
+    path = store / "calibration" / f"{key}.json"
+    if path.is_file():
+        calibration = json.loads(path.read_text())
+    else:
+        index = pd.read_csv(inputs / "index.csv")
+        good = index[
+            (index["split"] == "trainval") & (index["label"] == 0)
+            & index["fold"].isin(args.train_folds)
+            & (index["valid_end"] > index["valid_start"])
+        ]
+        groups = sorted(good[group_col(index)].astype(str).unique())
+        if len(groups) < 2:
+            raise SystemExit(
+                "Zur Schwellenkalibrierung werden mindestens zwei gute "
+                "Trainingsgruppen pro Trainings-Fold-Kombination benötigt."
             )
+        count = min(len(groups) - 1, max(1, int(np.ceil(len(groups) * args.calibration_fraction))))
+        rng = np.random.default_rng(args.calibration_seed)
+        holdout = sorted(rng.choice(groups, size=count, replace=False).tolist())
+        print(f"Kalibriere mit {count} zurückgehaltenen guten Trainingsgruppen.")
+        frames, _ = score_frames(args, holdout, calibrating=True)
+        levels = aggregate_scores(frames, args.topk)
+        calibration = {
+            "settings": settings,
+            "calibration_groups": holdout,
+            "thresholds": {
+                f"{level}_{column}": float(data[column].quantile(args.threshold_quantile))
+                for level, (data, columns) in levels.items()
+                for column in columns
+            },
+        }
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as file:
+            json.dump(calibration, file, indent=2)
+        Path(file.name).replace(path)
 
-        else:
-
-            score_columns = (
-                "score_max_mean_direction",
-                "score_max_max_direction",
-                "score_topk_mean_direction",
-                "score_topk_max_direction",
-            )
-
-        for score_col in score_columns:
-
-            add_binary_metrics(
-                metrics,
-                f"{level}_{score_col}",
-                data["label"],
-                data[score_col]
-            )
-
-    return sweep, group, metrics
+    print(f"Schwellen aus Trainingskalibrierung ({path}):")
+    print(json.dumps(calibration["thresholds"], indent=2))
+    return calibration
 
 
 # --------------------------------------------------------------------------- #
@@ -763,9 +872,7 @@ def evaluate(frame_scores, topk):
 # --------------------------------------------------------------------------- #
 
 @torch.no_grad()
-def cmd_score(args):
-
-    # FAISS wird nur für score und cv benötigt.
+def score_frames(args, calibration_groups, *, calibrating=False):
     faiss = import_faiss()
 
     if args.faiss_threads > 0:
@@ -777,13 +884,6 @@ def cmd_score(args):
 
     inputs = Path(args.inputs)
     store = Path(args.store)
-    out = Path(args.out)
-
-    out.mkdir(
-        parents=True,
-        exist_ok=True
-    )
-
     info_path = store / "store.json"
     manifest_path = store / "manifest.csv"
 
@@ -797,6 +897,8 @@ def cmd_score(args):
     info = json.loads(
         info_path.read_text()
     )
+
+    validate_random_weights(info)
 
     manifest = pd.read_csv(
         manifest_path
@@ -812,7 +914,7 @@ def cmd_score(args):
     # Split- und Fold-Prüfungen
     # ------------------------------------------------------------------ #
 
-    if args.eval_split == "trainval":
+    if not calibrating and args.eval_split == "trainval":
 
         if args.eval_folds is None:
 
@@ -827,7 +929,7 @@ def cmd_score(args):
                 "Leakage: --eval-folds und --train-folds überlappen."
             )
 
-    elif args.eval_folds is not None:
+    elif not calibrating and args.eval_folds is not None:
 
         raise SystemExit(
             "--eval-folds ist nur bei --eval-split trainval erlaubt."
@@ -835,11 +937,19 @@ def cmd_score(args):
 
     ds_eval = BottleDataset(
         inputs,
-        split=args.eval_split,
-        folds=args.eval_folds,
+        split="trainval" if calibrating else args.eval_split,
+        folds=args.train_folds if calibrating else args.eval_folds,
+        only_good=calibrating,
         mode="frame",
         frame_stride=args.frame_stride_eval
     )
+
+    if calibrating:
+        held_out = ds_eval.df[gcol].astype(str).isin(calibration_groups).to_numpy()
+        ds_eval.items = [(row, frame) for row, frame in ds_eval.items if held_out[row]]
+        eval_groups = set(ds_eval.df.loc[held_out, gcol].astype(str))
+    else:
+        eval_groups = set(ds_eval.df[gcol].astype(str))
 
     if len(ds_eval) == 0:
 
@@ -861,22 +971,21 @@ def cmd_score(args):
     bank_rows = index[
         (index.label == 0) &
         (index.split == "trainval") &
-        (index.fold.isin(args.train_folds))
+        (index.fold.isin(args.train_folds)) &
+        (~index[gcol].astype(str).isin(calibration_groups))
     ]
 
-    bank_groups = set(
-        bank_rows[gcol]
-    )
+    bank_groups = set(bank_rows[gcol].astype(str))
 
-    eval_groups = set(
-        ds_eval.df[gcol]
-    )
+    training_groups = bank_groups
+    if not calibrating:
+        training_groups = bank_groups.union(calibration_groups)
 
-    if bank_groups & eval_groups:
+    if training_groups & eval_groups:
 
         raise SystemExit(
             "Leakage: Eine Gruppe liegt gleichzeitig "
-            "in Bank und Auswertung."
+            "in Trainingsbank oder Kalibrierung und in der Auswertung."
         )
 
     missing = (
@@ -1047,6 +1156,13 @@ def cmd_score(args):
             add_chunk=args.faiss_add_chunk
         )
 
+        reference_norms = None
+        if args.distance_mode == "relative":
+            reference_norms = np.concatenate([
+                np.linalg.norm(chunk.float().numpy(), axis=1)
+                for chunk in bank.split(args.faiss_add_chunk)
+            ]).clip(min=1e-8)
+
         index_build_time = time.perf_counter() - t0
 
         bank_patch_count = len(bank)
@@ -1153,7 +1269,8 @@ def cmd_score(args):
                 distances = faiss_nn_dist(
                     query,
                     faiss_index,
-                    device
+                    device,
+                    reference_norms
                 )
 
                 sync_device(device)
@@ -1195,6 +1312,10 @@ def cmd_score(args):
                     batch["phase"][i]
                 )
 
+                pixels = anomaly_map.ravel()
+                count = max(1, round(len(pixels) * args.pixel_percent / 100))
+                score = np.partition(pixels, len(pixels) - count)[-count:].mean()
+
                 rows.append({
                     "bottle_id": bottle_id,
                     "group_id": group_map.get(
@@ -1203,10 +1324,10 @@ def cmd_score(args):
                     ),
                     "label": int(batch["label"][i]),
                     "phase": phase_value,
-                    "score": float(anomaly_map.max()),
+                    "score": float(score),
                 })
 
-                if args.save_maps:
+                if not calibrating and args.save_maps:
 
                     saved_maps.setdefault(
                         bottle_id,
@@ -1375,12 +1496,20 @@ def cmd_score(args):
     # Ergebnisse speichern
     # ------------------------------------------------------------------ #
 
-    frame_df = pd.DataFrame(rows)
+    return pd.DataFrame(rows), saved_maps
 
-    sweep_df, group_df, metrics = evaluate(
-        frame_df,
-        args.topk
-    )
+
+def cmd_score(args):
+    calibration = get_calibration(args)
+    frame_df, saved_maps = score_frames(args, calibration["calibration_groups"])
+    levels = aggregate_scores(frame_df, args.topk)
+    metrics = evaluate(levels, calibration["thresholds"])
+    sweep_df = levels["sweep"][0]
+    group_df = levels["group"][0]
+
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "calibration.json").write_text(json.dumps(calibration, indent=2))
 
     frame_df.to_csv(
         out / "frame_scores.csv",
@@ -1456,14 +1585,9 @@ def cmd_score(args):
         .to_string()
     )
 
-    print("\nMetriken (AUROC und AP):")
+    print("\nSchwellenwerte und Auswertungsmetriken:")
 
-    print(
-        json.dumps(metrics, indent=2)
-        if metrics
-        else
-        "Nur eine Klasse in der Auswertung; AUROC/AP nicht definiert."
-    )
+    print(json.dumps(metrics, indent=2))
 
     print(f"\nErgebnisse gespeichert unter: {out}")
 
@@ -1511,34 +1635,13 @@ def cmd_cv(args):
 
         print("=" * 72)
 
-        score_args = argparse.Namespace(
-
-            inputs=args.inputs,
-            store=args.store,
-            out=str(fold_out),
-
-            train_folds=train_folds,
-
-            eval_split="trainval",
-            eval_folds=[eval_fold],
-
-            coreset_ratio=args.coreset_ratio,
-            phase_centers=args.phase_centers,
-            phase_halfwidth=args.phase_halfwidth,
-
-            frame_stride_eval=args.frame_stride_eval,
-
-            topk=args.topk,
-            sigma=args.sigma,
-
-            bs=args.bs,
-            workers=args.workers,
-
-            save_maps=args.save_maps,
-
-            faiss_threads=args.faiss_threads,
-            faiss_add_chunk=args.faiss_add_chunk,
-        )
+        score_args = argparse.Namespace(**{
+            **vars(args),
+            "out": str(fold_out),
+            "train_folds": train_folds,
+            "eval_split": "trainval",
+            "eval_folds": [eval_fold],
+        })
 
         cmd_score(score_args)
 
@@ -1587,6 +1690,10 @@ def cmd_cv(args):
             pooled["label"],
             pooled[score_col]
         )
+        add_classification_metrics(
+            pooled_metrics, f"group_{score_col}", pooled["label"],
+            pooled[f"prediction_{score_col}"],
+        )
 
     (out_root / "oof_metrics.json").write_text(
         json.dumps(
@@ -1625,6 +1732,70 @@ def cmd_cv(args):
 # CLI
 # --------------------------------------------------------------------------- #
 
+def bounded_float(lower, upper, *, inclusive=False):
+    def parse(value):
+        number = float(value)
+        if not (lower <= number <= upper if inclusive else lower < number < upper):
+            raise argparse.ArgumentTypeError(f"Wert außerhalb des Bereichs {lower} bis {upper}.")
+        return number
+    return parse
+
+
+def positive_int(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("Wert muss mindestens 1 sein.")
+    return number
+
+
+def add_calibration_arguments(parser):
+    parser.add_argument(
+        "--phase-centers",
+        type=positive_int,
+        default=20
+    )
+
+    parser.add_argument(
+        "--phase-halfwidth",
+        type=float,
+        default=0.05
+    )
+
+    parser.add_argument(
+        "--frame-stride-eval",
+        type=positive_int,
+        default=1
+    )
+
+    parser.add_argument(
+        "--topk",
+        type=positive_int,
+        default=5
+    )
+
+    parser.add_argument(
+        "--sigma",
+        type=float,
+        default=4.0
+    )
+
+    parser.add_argument(
+        "--coreset-ratio", type=coreset_ratio, default=1.0,
+        help="Anteil der Trainingspatches je Phasenfenster (1 = alle).",
+    )
+    parser.add_argument(
+        "--pixel-percent", type=bounded_float(0, 100, inclusive=True), default=1.0,
+        help="Prozent der stärksten Pixel je Anomaliekarte mitteln (0 = Maximum).",
+    )
+    parser.add_argument(
+        "--distance-mode", choices=["relative", "absolute"], default="relative",
+        help="Patch-Distanz relativ zur Merkmalsnorm des nächsten Referenzpatches oder absolut.",
+    )
+    parser.add_argument("--threshold-quantile", type=bounded_float(0, 1), default=0.95)
+    parser.add_argument("--calibration-fraction", type=bounded_float(0, 1), default=0.2)
+    parser.add_argument("--calibration-seed", type=positive_int, default=42)
+
+
 def add_score_arguments(parser):
 
     parser.add_argument(
@@ -1662,35 +1833,7 @@ def add_score_arguments(parser):
         default=None
     )
 
-    parser.add_argument(
-        "--phase-centers",
-        type=int,
-        default=20
-    )
-
-    parser.add_argument(
-        "--phase-halfwidth",
-        type=float,
-        default=0.05
-    )
-
-    parser.add_argument(
-        "--frame-stride-eval",
-        type=int,
-        default=1
-    )
-
-    parser.add_argument(
-        "--topk",
-        type=int,
-        default=5
-    )
-
-    parser.add_argument(
-        "--sigma",
-        type=float,
-        default=4.0
-    )
+    add_calibration_arguments(parser)
 
     parser.add_argument(
         "--bs",
@@ -1721,7 +1864,7 @@ def add_score_arguments(parser):
 
     parser.add_argument(
         "--faiss-add-chunk",
-        type=int,
+        type=positive_int,
         default=65536,
         help=(
             "Anzahl der Vektoren pro Block beim Aufbau "
@@ -1795,6 +1938,11 @@ def main():
         action="store_true"
     )
 
+    build.add_argument("--train-folds", type=int, nargs="+")
+    build.add_argument("--faiss-threads", type=int, default=0)
+    build.add_argument("--faiss-add-chunk", type=positive_int, default=65536)
+    add_calibration_arguments(build)
+
     build.set_defaults(
         func=cmd_build
     )
@@ -1823,12 +1971,6 @@ def main():
         help="Automatische K-Fold-Cross-Validation"
     )
 
-    for command in (score, cv):
-        command.add_argument(
-            "--coreset-ratio", type=coreset_ratio, default=1.0,
-            help="Anteil der Trainingspatches je Phasenfenster (1 = alle, 0.1 = 10 %%).",
-        )
-
     cv.add_argument(
         "--inputs",
         required=True
@@ -1851,35 +1993,7 @@ def main():
         required=True
     )
 
-    cv.add_argument(
-        "--phase-centers",
-        type=int,
-        default=20
-    )
-
-    cv.add_argument(
-        "--phase-halfwidth",
-        type=float,
-        default=0.05
-    )
-
-    cv.add_argument(
-        "--frame-stride-eval",
-        type=int,
-        default=1
-    )
-
-    cv.add_argument(
-        "--topk",
-        type=int,
-        default=5
-    )
-
-    cv.add_argument(
-        "--sigma",
-        type=float,
-        default=4.0
-    )
+    add_calibration_arguments(cv)
 
     cv.add_argument(
         "--bs",
@@ -1906,7 +2020,7 @@ def main():
 
     cv.add_argument(
         "--faiss-add-chunk",
-        type=int,
+        type=positive_int,
         default=65536
     )
 
