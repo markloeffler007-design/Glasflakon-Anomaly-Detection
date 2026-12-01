@@ -1780,7 +1780,7 @@ def add_calibration_arguments(parser):
     )
 
     parser.add_argument(
-        "--coreset-ratio", type=coreset_ratio, default=1.0,
+        "--coreset-ratio", type=coreset_ratio, default=0.1,
         help="Anteil der Trainingspatches je Phasenfenster (1 = alle).",
     )
     parser.add_argument(
