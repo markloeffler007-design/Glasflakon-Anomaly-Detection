@@ -55,7 +55,7 @@ DEFAULT_ROOT = Path(r"D:\1.Glass")
 DEFAULT_OUT = Path(r"C:\Glasflakons\Input")
 
 # Standard-Bildgröße
-DEFAULT_OUT_SIZE = (270, 480)
+DEFAULT_OUT_SIZE = (480, 270)
 
 # Standard-Farbkanal: "red" oder "gray"
 DEFAULT_CHANNEL = "red"
