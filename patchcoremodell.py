@@ -24,10 +24,15 @@ Wichtig:
 - score und cv verwenden die zur Trainingsbank und Score-Konfiguration passenden
   Schwellen. Fehlt eine Kalibrierung, wird sie vor der Auswertung nachgeholt.
 - Ausgaben enthalten AUROC, AP, Accuracy, Precision, Recall, F1 und FPR.
-- Standard-Frame-Score: Mittelwert des höchsten Prozents der geglätteten
-  relativen Patch-Distanzen (Prozent der Merkmalsnorm des Referenzpatches).
-  Die Prozentwerte beziehen sich auf Bildmerkmale, nicht auf rohe Grauwerte.
-  --pixel-percent 0 --distance-mode absolute stellt den früheren Maximalwert her.
+- score_raw ist standardmäßig der Mittelwert des höchsten Prozents der geglätteten
+  Patch-Distanzen, gemessen in Prozent der Merkmalsnorm des Referenzpatches.
+- score gibt an, um wie viele robuste Streuungseinheiten der Frame über dem
+  Median guter Kalibrierframes derselben Scanrichtung und Phase liegt.
+  Bei weniger als acht Referenzframes in einem Abschnitt gelten die globalen
+  Kalibrierwerte. Die gespeicherten Karten zeigen weiterhin die Patch-Distanzen.
+  Alle Maxima, Top-k-Mittel und Entscheidungsschwellen verwenden diesen Score.
+  --phase-bins 0 verwendet score_raw direkt. Zusammen mit --pixel-percent 0
+  und --distance-mode absolute ergibt das wieder das absolute Pixelmaximum.
 - Die Nearest-Neighbor-Suche erfolgt mit FAISS IndexFlatL2.
 - IndexFlatL2 führt eine exakte Suche durch.
 - FAISS liefert quadrierte L2-Distanzen. Diese werden vor der weiteren
@@ -53,6 +58,7 @@ from torch.utils.data import DataLoader, Subset
 from torchvision.models import Wide_ResNet50_2_Weights, wide_resnet50_2
 
 from bottle_dataset import BottleDataset
+from phase_calibration import PhaseCalibration
 
 
 RANDOM_WEIGHTS_SEED = 42
@@ -747,6 +753,13 @@ def add_binary_metrics(result, prefix, labels, scores):
     )
 
 
+def apply_frame_calibration(frames, reference):
+    """Bewahrt den Rohwert und setzt den Entscheidungsscore vor der Aggregation."""
+    result = frames.rename(columns={"score": "score_raw"})
+    result["score"] = reference.transform(frames)
+    return result
+
+
 def aggregate_scores(frame_scores, topk):
 
     # Kennzahlen pro bottle_id
@@ -808,12 +821,12 @@ def get_calibration(args):
     inputs = Path(args.inputs).resolve()
     store = Path(args.store)
     settings = {
-        "version": 1,
+        "version": 2,
         "inputs": str(inputs),
         "train_folds": sorted(set(args.train_folds)),
         **{name: getattr(args, name) for name in (
             "phase_centers", "phase_halfwidth", "coreset_ratio", "frame_stride_eval",
-            "sigma", "topk", "pixel_percent", "distance_mode",
+            "sigma", "topk", "pixel_percent", "distance_mode", "phase_bins",
             "threshold_quantile", "calibration_fraction", "calibration_seed",
         )},
     }
@@ -847,10 +860,12 @@ def get_calibration(args):
         holdout = sorted(rng.choice(groups, size=count, replace=False).tolist())
         print(f"Kalibriere mit {count} zurückgehaltenen guten Trainingsgruppen.")
         frames, _ = score_frames(args, holdout, calibrating=True)
-        levels = aggregate_scores(frames, args.topk)
+        reference = PhaseCalibration(args.phase_bins).fit(frames)
+        levels = aggregate_scores(apply_frame_calibration(frames, reference), args.topk)
         calibration = {
             "settings": settings,
             "calibration_groups": holdout,
+            "phase": reference.to_dict(),
             "thresholds": {
                 f"{level}_{column}": float(data[column].quantile(args.threshold_quantile))
                 for level, (data, columns) in levels.items()
@@ -1323,6 +1338,7 @@ def score_frames(args, calibration_groups, *, calibrating=False):
                         bottle_id
                     ),
                     "label": int(batch["label"][i]),
+                    "direction": batch["direction"][i] if "direction" in batch else "all",
                     "phase": phase_value,
                     "score": float(score),
                 })
@@ -1502,6 +1518,7 @@ def score_frames(args, calibration_groups, *, calibrating=False):
 def cmd_score(args):
     calibration = get_calibration(args)
     frame_df, saved_maps = score_frames(args, calibration["calibration_groups"])
+    frame_df = apply_frame_calibration(frame_df, PhaseCalibration.from_dict(calibration["phase"]))
     levels = aggregate_scores(frame_df, args.topk)
     metrics = evaluate(levels, calibration["thresholds"])
     sweep_df = levels["sweep"][0]
@@ -1748,7 +1765,19 @@ def positive_int(value):
     return number
 
 
+def nonnegative_int(value):
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("Wert muss mindestens 0 sein.")
+    return number
+
+
 def add_calibration_arguments(parser):
+    parser.add_argument(
+        "--phase-bins", type=nonnegative_int, default=10,
+        help="Anzahl der Phasenabschnitte je Scanrichtung zur Kalibrierung des "
+             "Frame-Scores an Gutflakons (Standard: 10, 0 = Rohscore verwenden).",
+    )
     parser.add_argument(
         "--phase-centers",
         type=positive_int,
