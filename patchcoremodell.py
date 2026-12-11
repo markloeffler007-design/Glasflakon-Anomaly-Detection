@@ -888,7 +888,7 @@ def get_calibration(args):
 # --------------------------------------------------------------------------- #
 
 @torch.no_grad()
-def score_frames(args, calibration_groups, *, calibrating=False, single_frame=None):
+def score_frames(args, calibration_groups, *, calibrating=False, external_frames=None):
     faiss = import_faiss()
 
     if args.faiss_threads > 0:
@@ -951,7 +951,7 @@ def score_frames(args, calibration_groups, *, calibrating=False, single_frame=No
             "--eval-folds ist nur bei --eval-split trainval erlaubt."
         )
 
-    if single_frame is None:
+    if external_frames is None:
         ds_eval = BottleDataset(
             inputs,
             split="trainval" if calibrating else args.eval_split,
@@ -978,10 +978,7 @@ def score_frames(args, calibration_groups, *, calibrating=False, single_frame=No
         mean, std = ds_eval.mean, ds_eval.std
         sequence_count = len(ds_eval.df)
     else:
-        sample, phase, mean, std = single_frame
-        ds_eval = [sample]
-        phases = np.array([phase])
-        sequence_count = 1
+        ds_eval, phases, mean, std, sequence_count = external_frames
         eval_groups = set()  # Ein externes Bild hat keine Gruppe im Eingabeindex.
 
     if len(ds_eval) == 0:
@@ -1526,12 +1523,7 @@ def score_frames(args, calibration_groups, *, calibrating=False, single_frame=No
     return pd.DataFrame(rows), saved_maps
 
 
-def cmd_score_image(args):
-    """Bewertet ein externes Rohbild mit einer bestehenden Trainingsbank und Frame-Schwelle."""
-    from Preprocessing import load_frame
-
-    if args.frame_index >= args.n_frames:
-        raise SystemExit("--frame-index muss zwischen 0 und --n-frames minus 1 liegen.")
+def load_score_run(args):
     try:
         run = json.loads((args.run / "config.json").read_text())
         cal = json.loads((args.run / "calibration.json").read_text())
@@ -1543,27 +1535,37 @@ def cmd_score_image(args):
             raise SystemExit("Index, Statistiken oder Patch-Store passen nicht mehr zur gespeicherten Kalibrierung.")
         prep = json.loads((inputs / "config.json").read_text())
         stats = json.loads((inputs / "stats.json").read_text())
-        pixels = load_frame(args.image, prep["roi"], prep["out_size_width_height"], prep["channel"])
-        threshold = cal["thresholds"]["frame_score"]
         reference = (PhaseCalibration(0) if settings.get("version") == 1
                      else PhaseCalibration.from_dict(cal["phase"]))
     except (OSError, KeyError, ValueError) as exc:
         raise SystemExit(f"Bild oder Dateien des früheren Score-Laufs nicht verwendbar: {exc}") from exc
 
     mean, std = float(stats["mean"]), max(float(stats["std"]), 1e-8)
+    options = argparse.Namespace(**{
+        **settings, "inputs": inputs, "store": store, "eval_split": "test", "eval_folds": None,
+        "save_maps": False, "workers": 0, "bs": int(run.get("bs", 1)),
+        "faiss_threads": int(run.get("faiss_threads", 0)),
+        "faiss_add_chunk": int(run.get("faiss_add_chunk", 65536)),
+    })
+    return options, cal, prep, mean, std, reference
+
+
+def cmd_score_image(args):
+    """Bewertet ein externes Rohbild mit einer bestehenden Trainingsbank und Frame-Schwelle."""
+    from Preprocessing import load_frame
+
+    if args.frame_index >= args.n_frames:
+        raise SystemExit("--frame-index muss zwischen 0 und --n-frames minus 1 liegen.")
+    options, cal, prep, mean, std, reference = load_score_run(args)
+    pixels = load_frame(args.image, prep["roi"], prep["out_size_width_height"], prep["channel"])
+    threshold = cal["thresholds"]["frame_score"]
     phase = args.frame_index / args.n_frames
     sample = {
         "x": (torch.from_numpy(pixels).unsqueeze(0).float() / 255.0 - mean) / std,
         "bottle_id": str(args.image), "label": -1,
         "direction": args.direction, "phase": torch.tensor(phase, dtype=torch.float32),
     }
-    options = argparse.Namespace(**{
-        **settings, "inputs": inputs, "store": store, "eval_split": "test", "eval_folds": None,
-        "save_maps": False, "workers": 0, "bs": 1,
-        "faiss_threads": int(run.get("faiss_threads", 0)),
-        "faiss_add_chunk": int(run.get("faiss_add_chunk", 65536)),
-    })
-    frames, _ = score_frames(options, cal["calibration_groups"], single_frame=(sample, phase, mean, std))
+    frames, _ = score_frames(options, cal["calibration_groups"], external_frames=([sample], np.array([phase]), mean, std, 1))
     frame = apply_frame_calibration(frames, reference).iloc[0]
     print(json.dumps({
         "image": str(args.image), "direction": args.direction,
@@ -1571,6 +1573,57 @@ def cmd_score_image(args):
         "score_raw": float(frame["score_raw"]), "score": float(frame["score"]),
         "threshold_score": threshold, "prediction_score": int(frame["score"] > threshold),
     }, indent=2, ensure_ascii=False))
+
+
+class ExternalBottleFrames:
+    def __init__(self, sequences, stride, mean, std):
+        self.sequences = sequences
+        self.mean = mean
+        self.std = std
+        self.items = [(direction, i) for direction, seq in sequences.items()
+                      for i in range(0, len(seq), stride)]
+        self.phases = np.array([i / len(sequences[d]) for d, i in self.items])
+
+    def __len__(self):
+        return len(self.items)
+
+    def __getitem__(self, k):
+        direction, i = self.items[k]
+        pixels = torch.from_numpy(self.sequences[direction][i]).unsqueeze(0).float() / 255.0
+        return {"x": (pixels - self.mean) / self.std, "bottle_id": direction,
+                "direction": direction, "label": -1,
+                "phase": torch.tensor(self.phases[k], dtype=torch.float32)}
+
+
+def cmd_score_bottle(args):
+    """Prüft die beiden Fahrten eines neuen Flakons ohne Änderung am Trainingsindex."""
+    from Preprocessing import load_sequence
+
+    if args.forward.resolve() == args.backward.resolve():
+        raise SystemExit("Hin- und Rückfahrt benötigen zwei unterschiedliche Ordner.")
+    options, cal, prep, mean, std, reference = load_score_run(args)
+    sequences = {}
+    for direction in ("forward", "backward"):
+        folder = getattr(args, direction)
+        if not folder.is_dir():
+            raise SystemExit(f"Bildordner fehlt: {folder}")
+        sequences[direction], _ = load_sequence(folder, prep["roi"], prep["out_size_width_height"], prep["channel"])
+    data = ExternalBottleFrames(sequences, options.frame_stride_eval, mean, std)
+    frames, _ = score_frames(options, cal["calibration_groups"],
+                             external_frames=(data, data.phases, mean, std, 2))
+    frames = apply_frame_calibration(frames, reference)
+    frames["group_id"] = "Prüfflakon"
+    group, columns = aggregate_scores(frames, options.topk)["group"]
+    results = {}
+    for column in columns:
+        value = float(group.iloc[0][column])
+        threshold = cal["thresholds"]["group_" + column]
+        results[column] = {"score": value, "threshold": threshold, "auffaellig": value > threshold}
+    primary = results["score_topk_mean_direction"]
+    print(json.dumps({"entscheidung": "auffällig" if primary["auffaellig"] else "gut",
+                      "kriterium": "score_topk_mean_direction", "topk": options.topk,
+                      "bewertete_frames": len(frames), "flakonscores": results},
+                     indent=2, ensure_ascii=False))
 
 
 def cmd_score(args):
@@ -2124,6 +2177,14 @@ def main():
     image.add_argument("--store", type=Path, help="Pfad zum ursprünglichen Patch-Store, falls verschoben")
     image.add_argument("--inputs", type=Path, help="Pfad zu den ursprünglichen Preprocessing-Daten, falls verschoben")
     image.set_defaults(func=cmd_score_image)
+
+    bottle = subparsers.add_parser("score-bottle", help="Neuen Flakon anhand beider Rohbildfahrten prüfen")
+    bottle.add_argument("--run", type=Path, required=True, help="Ergebnisordner des kalibrierten Laufs")
+    bottle.add_argument("--forward", type=Path, required=True, help="Rohbildordner der Hinfahrt")
+    bottle.add_argument("--backward", type=Path, required=True, help="Rohbildordner der Rückfahrt")
+    bottle.add_argument("--store", type=Path, help="Verschobener ursprünglicher Store")
+    bottle.add_argument("--inputs", type=Path, help="Verschobene ursprüngliche Preprocessing-Daten")
+    bottle.set_defaults(func=cmd_score_bottle)
 
     args = parser.parse_args()
 
