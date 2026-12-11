@@ -264,6 +264,73 @@ def find_direction_dirs(root):
 # 6. BILDSEQUENZ LADEN UND AUFBEREITEN
 # ============================================================
 
+def load_frame(path, roi, out_size, channel):
+    image = cv2.imread(
+        str(path),
+        cv2.IMREAD_COLOR
+    )
+
+    if image is None:
+        raise ValueError(
+            f"Bild kann nicht gelesen werden: {path}"
+        )
+
+    # ----------------------------------------------------
+    # Farbkanal auswählen
+    # ----------------------------------------------------
+
+    if channel == "red":
+
+        # OpenCV verwendet BGR:
+        # Index 2 entspricht Rot.
+
+        image = image[:, :, 2]
+
+    elif channel == "gray":
+
+        image = cv2.cvtColor(
+            image,
+            cv2.COLOR_BGR2GRAY
+        )
+
+    else:
+        raise ValueError(
+            f"Unbekannter Farbkanal: {channel}"
+        )
+
+    # ----------------------------------------------------
+    # ROI ausschneiden
+    # ----------------------------------------------------
+
+    if roi is not None:
+
+        y0, y1, x0, x1 = roi
+
+        if not (
+            0 <= y0 < y1 <= image.shape[0]
+            and 0 <= x0 < x1 <= image.shape[1]
+        ):
+            raise ValueError(
+                f"ROI {roi} liegt außerhalb des Bildes "
+                f"{path} mit Größe {image.shape}."
+            )
+
+        image = image[y0:y1, x0:x1]
+
+    # ----------------------------------------------------
+    # Bildgröße anpassen
+    # ----------------------------------------------------
+
+    width, height = out_size
+
+    image = cv2.resize(
+        image,
+        (width, height),
+        interpolation=cv2.INTER_AREA
+    )
+    return image
+
+
 def load_sequence(
     folder,
     roi=None,
@@ -308,70 +375,7 @@ def load_sequence(
 
     for path in files:
 
-        image = cv2.imread(
-            str(path),
-            cv2.IMREAD_COLOR
-        )
-
-        if image is None:
-            raise ValueError(
-                f"Bild kann nicht gelesen werden: {path}"
-            )
-
-        # ----------------------------------------------------
-        # Farbkanal auswählen
-        # ----------------------------------------------------
-
-        if channel == "red":
-
-            # OpenCV verwendet BGR:
-            # Index 2 entspricht Rot.
-
-            image = image[:, :, 2]
-
-        elif channel == "gray":
-
-            image = cv2.cvtColor(
-                image,
-                cv2.COLOR_BGR2GRAY
-            )
-
-        else:
-            raise ValueError(
-                f"Unbekannter Farbkanal: {channel}"
-            )
-
-        # ----------------------------------------------------
-        # ROI ausschneiden
-        # ----------------------------------------------------
-
-        if roi is not None:
-
-            y0, y1, x0, x1 = roi
-
-            if not (
-                0 <= y0 < y1 <= image.shape[0]
-                and 0 <= x0 < x1 <= image.shape[1]
-            ):
-                raise ValueError(
-                    f"ROI {roi} liegt außerhalb des Bildes "
-                    f"{path} mit Größe {image.shape}."
-                )
-
-            image = image[y0:y1, x0:x1]
-
-        # ----------------------------------------------------
-        # Bildgröße anpassen
-        # ----------------------------------------------------
-
-        width, height = out_size
-
-        image = cv2.resize(
-            image,
-            (width, height),
-            interpolation=cv2.INTER_AREA
-        )
-
+        image = load_frame(path, roi, out_size, channel)
         frames.append(image)
 
     return np.stack(frames).astype(np.uint8), files

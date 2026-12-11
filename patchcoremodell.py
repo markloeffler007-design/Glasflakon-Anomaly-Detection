@@ -5,6 +5,7 @@ PatchCore mit persistentem Patch-Speicher, FAISS und Cross-Validation.
 Befehle:
   build  Extrahiert Features aus guten trainval-Sequenzen und kalibriert Schwellen.
   score  Wertet eine Fold-Kombination oder das unabhängige Testset aus.
+  score-image  Prüft ein neues Rohbild mit der Kalibrierung eines Score-Laufs.
   cv     Führt automatisch eine K-Fold-Cross-Validation durch und erstellt
          zusätzlich gepoolte Out-of-Fold-Metriken.
 
@@ -887,7 +888,7 @@ def get_calibration(args):
 # --------------------------------------------------------------------------- #
 
 @torch.no_grad()
-def score_frames(args, calibration_groups, *, calibrating=False):
+def score_frames(args, calibration_groups, *, calibrating=False, single_frame=None):
     faiss = import_faiss()
 
     if args.faiss_threads > 0:
@@ -950,21 +951,38 @@ def score_frames(args, calibration_groups, *, calibrating=False):
             "--eval-folds ist nur bei --eval-split trainval erlaubt."
         )
 
-    ds_eval = BottleDataset(
-        inputs,
-        split="trainval" if calibrating else args.eval_split,
-        folds=args.train_folds if calibrating else args.eval_folds,
-        only_good=calibrating,
-        mode="frame",
-        frame_stride=args.frame_stride_eval
-    )
+    if single_frame is None:
+        ds_eval = BottleDataset(
+            inputs,
+            split="trainval" if calibrating else args.eval_split,
+            folds=args.train_folds if calibrating else args.eval_folds,
+            only_good=calibrating,
+            mode="frame",
+            frame_stride=args.frame_stride_eval
+        )
 
-    if calibrating:
-        held_out = ds_eval.df[gcol].astype(str).isin(calibration_groups).to_numpy()
-        ds_eval.items = [(row, frame) for row, frame in ds_eval.items if held_out[row]]
-        eval_groups = set(ds_eval.df.loc[held_out, gcol].astype(str))
+        if calibrating:
+            held_out = ds_eval.df[gcol].astype(str).isin(calibration_groups).to_numpy()
+            ds_eval.items = [(row, frame) for row, frame in ds_eval.items if held_out[row]]
+            eval_groups = set(ds_eval.df.loc[held_out, gcol].astype(str))
+        else:
+            eval_groups = set(ds_eval.df[gcol].astype(str))
+
+        n_frames = ds_eval.df.n_frames.to_numpy()
+
+        phases = np.array([
+            t / n_frames[i]
+            for i, t in ds_eval.items
+        ])
+
+        mean, std = ds_eval.mean, ds_eval.std
+        sequence_count = len(ds_eval.df)
     else:
-        eval_groups = set(ds_eval.df[gcol].astype(str))
+        sample, phase, mean, std = single_frame
+        ds_eval = [sample]
+        phases = np.array([phase])
+        sequence_count = 1
+        eval_groups = set()  # Ein externes Bild hat keine Gruppe im Eingabeindex.
 
     if len(ds_eval) == 0:
 
@@ -1045,13 +1063,6 @@ def score_frames(args, calibration_groups, *, calibrating=False):
         np.arange(num_centers) + 0.5
     ) / num_centers
 
-    n_frames = ds_eval.df.n_frames.to_numpy()
-
-    phases = np.array([
-        t / n_frames[i]
-        for i, t in ds_eval.items
-    ])
-
     assignment = np.abs(
         phases[:, None] - centers[None, :]
     ).argmin(1)
@@ -1063,7 +1074,7 @@ def score_frames(args, calibration_groups, *, calibrating=False):
 
     print(
         f"Eval: {len(ds_eval)} Frames "
-        f"aus {len(ds_eval.df)} Sequenzen"
+        f"aus {sequence_count} Sequenzen"
     )
 
     print(
@@ -1246,8 +1257,8 @@ def score_frames(args, calibration_groups, *, calibrating=False):
 
             x = to_imagenet(
                 batch["x"].to(device),
-                ds_eval.mean,
-                ds_eval.std
+                mean,
+                std
             )
 
             image_h, image_w = x.shape[-2:]
@@ -1338,7 +1349,7 @@ def score_frames(args, calibration_groups, *, calibrating=False):
                         bottle_id
                     ),
                     "label": int(batch["label"][i]),
-                    "direction": batch["direction"][i] if "direction" in batch else "all",
+                    "direction": batch["direction"][i] if "direction" in index and "direction" in batch else "all",
                     "phase": phase_value,
                     "score": float(score),
                 })
@@ -1513,6 +1524,53 @@ def score_frames(args, calibration_groups, *, calibrating=False):
     # ------------------------------------------------------------------ #
 
     return pd.DataFrame(rows), saved_maps
+
+
+def cmd_score_image(args):
+    """Bewertet ein externes Rohbild mit einer bestehenden Trainingsbank und Frame-Schwelle."""
+    from Preprocessing import load_frame
+
+    if args.frame_index >= args.n_frames:
+        raise SystemExit("--frame-index muss zwischen 0 und --n-frames minus 1 liegen.")
+    try:
+        run = json.loads((args.run / "config.json").read_text())
+        cal = json.loads((args.run / "calibration.json").read_text())
+        settings = cal["settings"]
+        inputs = args.inputs or Path(settings["inputs"])
+        store = args.store or Path(run["store"])
+        files = [inputs / "index.csv", inputs / "stats.json", store / "store.json", store / "manifest.csv"]
+        if [path.stat().st_mtime_ns for path in files] != settings["file_versions"]:
+            raise SystemExit("Index, Statistiken oder Patch-Store passen nicht mehr zur gespeicherten Kalibrierung.")
+        prep = json.loads((inputs / "config.json").read_text())
+        stats = json.loads((inputs / "stats.json").read_text())
+        pixels = load_frame(args.image, prep["roi"], prep["out_size_width_height"], prep["channel"])
+        threshold = cal["thresholds"]["frame_score"]
+        reference = (PhaseCalibration(0) if settings.get("version") == 1
+                     else PhaseCalibration.from_dict(cal["phase"]))
+    except (OSError, KeyError, ValueError) as exc:
+        raise SystemExit(f"Bild oder Dateien des früheren Score-Laufs nicht verwendbar: {exc}") from exc
+
+    mean, std = float(stats["mean"]), max(float(stats["std"]), 1e-8)
+    phase = args.frame_index / args.n_frames
+    sample = {
+        "x": (torch.from_numpy(pixels).unsqueeze(0).float() / 255.0 - mean) / std,
+        "bottle_id": str(args.image), "label": -1,
+        "direction": args.direction, "phase": torch.tensor(phase, dtype=torch.float32),
+    }
+    options = argparse.Namespace(**{
+        **settings, "inputs": inputs, "store": store, "eval_split": "test", "eval_folds": None,
+        "save_maps": False, "workers": 0, "bs": 1,
+        "faiss_threads": int(run.get("faiss_threads", 0)),
+        "faiss_add_chunk": int(run.get("faiss_add_chunk", 65536)),
+    })
+    frames, _ = score_frames(options, cal["calibration_groups"], single_frame=(sample, phase, mean, std))
+    frame = apply_frame_calibration(frames, reference).iloc[0]
+    print(json.dumps({
+        "image": str(args.image), "direction": args.direction,
+        "frame_index": args.frame_index, "n_frames": args.n_frames, "phase": phase,
+        "score_raw": float(frame["score_raw"]), "score": float(frame["score"]),
+        "threshold_score": threshold, "prediction_score": int(frame["score"] > threshold),
+    }, indent=2, ensure_ascii=False))
 
 
 def cmd_score(args):
@@ -2056,6 +2114,16 @@ def main():
     cv.set_defaults(
         func=cmd_cv
     )
+
+    image = subparsers.add_parser("score-image", help="Ein Rohbild anhand eines früheren Score-Laufs prüfen")
+    image.add_argument("--run", type=Path, required=True, help="Ergebnisordner mit config.json und calibration.json")
+    image.add_argument("--image", type=Path, required=True, help="Pfad zum Rohbild")
+    image.add_argument("--direction", choices=["forward", "backward"], required=True)
+    image.add_argument("--frame-index", type=nonnegative_int, required=True, help="Index in Aufnahmereihenfolge ab 0")
+    image.add_argument("--n-frames", type=positive_int, required=True, help="Gesamtzahl der Frames dieser Fahrt")
+    image.add_argument("--store", type=Path, help="Pfad zum ursprünglichen Patch-Store, falls verschoben")
+    image.add_argument("--inputs", type=Path, help="Pfad zu den ursprünglichen Preprocessing-Daten, falls verschoben")
+    image.set_defaults(func=cmd_score_image)
 
     args = parser.parse_args()
 
