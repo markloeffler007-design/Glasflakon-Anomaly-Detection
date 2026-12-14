@@ -43,6 +43,9 @@ Wichtig:
 
 import argparse
 import hashlib
+import shutil
+from datetime import datetime
+from tempfile import TemporaryDirectory
 import json
 import time
 from tempfile import NamedTemporaryFile
@@ -1602,17 +1605,34 @@ def cmd_score_bottle(args):
     if args.forward.resolve() == args.backward.resolve():
         raise SystemExit("Hin- und Rückfahrt benötigen zwei unterschiedliche Ordner.")
     options, cal, prep, mean, std, reference = load_score_run(args)
+    root = args.out or args.forward.resolve().parent / "PatchCore_Result"
+    root.mkdir(parents=True, exist_ok=True)
     sequences = {}
+    sources = {}
     for direction in ("forward", "backward"):
         folder = getattr(args, direction)
         if not folder.is_dir():
             raise SystemExit(f"Bildordner fehlt: {folder}")
-        sequences[direction], _ = load_sequence(folder, prep["roi"], prep["out_size_width_height"], prep["channel"])
+        sequences[direction], sources[direction] = load_sequence(folder, prep["roi"], prep["out_size_width_height"], prep["channel"])
     data = ExternalBottleFrames(sequences, options.frame_stride_eval, mean, std)
     frames, _ = score_frames(options, cal["calibration_groups"],
                              external_frames=(data, data.phases, mean, std, 2))
     frames = apply_frame_calibration(frames, reference)
-    frames["group_id"] = "Prüfflakon"
+    frames["group_id"] = args.forward.resolve().parent.name
+    frames["direction"] = frames["bottle_id"]
+    frames["frame_index"] = [
+        round(phase * len(sources[direction]))
+        for direction, phase in zip(frames.direction, frames.phase)
+    ]
+    frames["source_file"] = [
+        str(sources[row.direction][row.frame_index].resolve()) for row in frames.itertuples()
+    ]
+    frames["threshold_score"] = cal["thresholds"]["frame_score"]
+    frames["prediction_score"] = (frames.score > frames.threshold_score).astype(int)
+    frames = frames.sort_values(["direction", "frame_index"], ascending=[False, True])
+    frames["in_decision"] = frames.groupby("direction").score.rank(
+        method="first", ascending=False
+    ) <= options.topk
     group, columns = aggregate_scores(frames, options.topk)["group"]
     results = {}
     for column in columns:
@@ -1620,10 +1640,27 @@ def cmd_score_bottle(args):
         threshold = cal["thresholds"]["group_" + column]
         results[column] = {"score": value, "threshold": threshold, "auffaellig": value > threshold}
     primary = results["score_topk_mean_direction"]
-    print(json.dumps({"entscheidung": "auffällig" if primary["auffaellig"] else "gut",
+    summary = {"entscheidung": "auffällig" if primary["auffaellig"] else "gut",
                       "kriterium": "score_topk_mean_direction", "topk": options.topk,
-                      "bewertete_frames": len(frames), "flakonscores": results},
-                     indent=2, ensure_ascii=False))
+                      "bewertete_frames": len(frames), "flakonscores": results, "run": str(args.run.resolve())}
+    top = frames.nlargest(10, "score").copy()
+    top.insert(0, "rank", range(1, len(top) + 1))
+    with TemporaryDirectory(dir=root) as tmp:
+        folder = Path(tmp) / "export"
+        images = folder / "top10"
+        images.mkdir(parents=True)
+        for row in top.itertuples(index=False):
+            source = Path(row.source_file)
+            name = f"{row.rank:02d}_{row.direction}_{row.frame_index:04d}{source.suffix}"
+            shutil.copyfile(source, images / name)
+        frames.drop(columns="label").to_csv(folder / "frame_scores.csv", index=False)
+        top.drop(columns="label").to_csv(folder / "top10_frames.csv", index=False)
+        report = json.dumps(summary, indent=2, ensure_ascii=False)
+        (folder / "result.json").write_text(report, encoding="utf-8")
+        destination = root / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        folder.rename(destination)
+    print(f"Ergebnisse gespeichert unter: {destination.resolve()}")
+    print(report)
 
 
 def cmd_score(args):
@@ -2184,6 +2221,7 @@ def main():
     bottle.add_argument("--backward", type=Path, required=True, help="Rohbildordner der Rückfahrt")
     bottle.add_argument("--store", type=Path, help="Verschobener ursprünglicher Store")
     bottle.add_argument("--inputs", type=Path, help="Verschobene ursprüngliche Preprocessing-Daten")
+    bottle.add_argument("--out", type=Path, help="Zielordner für datierte Ergebnisse (Standard: PatchCore_Result neben der Hinfahrt)")
     bottle.set_defaults(func=cmd_score_bottle)
 
     args = parser.parse_args()
